@@ -22,9 +22,88 @@ Key Triton concepts introduced:
 - tl.constexpr: Compile-time constants (like BLOCK_SIZE) that Triton optimizes for
 """
 
+import os
+import pathlib
+import threading
+
 import torch
-import triton
-import triton.language as tl
+
+try:
+    import triton
+    import triton.language as tl
+    _TRITON_IMPORT_ERROR = None
+except ImportError as exc:  # MUSA-only installs need not ship Triton.
+    _TRITON_IMPORT_ERROR = exc
+
+    class _MissingTriton:
+        @staticmethod
+        def jit(function):
+            return function
+
+        @staticmethod
+        def next_power_of_2(_value):
+            raise RuntimeError("Triton is unavailable for this non-MUSA tensor")
+
+    class _MissingTritonLanguage:
+        constexpr = object()
+
+    triton = _MissingTriton()
+    tl = _MissingTritonLanguage()
+
+
+_MUSA_EXTENSION = None
+_MUSA_EXTENSION_LOCK = threading.Lock()
+
+_NATIVE_VARIANTS = {
+    "production": ("rmsnorm_musa", 0),
+    "no_store": ("rmsnorm_musa_no_store", 1),
+    "wrong_row": ("rmsnorm_musa_wrong_row", 2),
+}
+
+
+def _load_musa_extension():
+    """Build/load the repository-owned MUSA kernels, failing loudly on errors.
+
+    ``RMSNORM_NATIVE_MUTATION`` is intentionally an opt-in test-only switch.
+    It selects a separately built compile-time variant in an isolated child
+    process; the production default has no mutation macro at all.  All
+    variants register the same ``rmsnorm_musa`` dispatcher names, so the
+    mutation runner exercises precisely the production autograd path.
+    """
+    global _MUSA_EXTENSION
+    if _MUSA_EXTENSION is None:
+        with _MUSA_EXTENSION_LOCK:
+            if _MUSA_EXTENSION is None:
+                from torch_musa.utils.musa_extension import load
+
+                root = pathlib.Path(__file__).resolve().parent
+                variant = os.environ.get("RMSNORM_NATIVE_MUTATION", "production")
+                if variant not in _NATIVE_VARIANTS:
+                    raise RuntimeError(f"unknown RMSNorm native variant: {variant!r}")
+                name, mutation = _NATIVE_VARIANTS[variant]
+                kwargs = dict(
+                    name=name,
+                    sources=[str(root / "rmsnorm_musa.cpp"), str(root / "rmsnorm_musa.mu")],
+                    extra_musa_cflags=["--offload-arch=mp_31"],
+                    verbose=True,
+                    keep_intermediates=True,
+                    is_python_module=False,
+                )
+                if mutation:
+                    kwargs["extra_musa_cflags"].append(f"-DRMSNORM_MUTATION={mutation}")
+                build_dir = os.environ.get("RMSNORM_BUILD_DIR")
+                if build_dir:
+                    kwargs["build_directory"] = build_dir
+                load(**kwargs)
+                _MUSA_EXTENSION = torch.ops.rmsnorm_musa
+    return _MUSA_EXTENSION
+
+
+def _require_triton():
+    if _TRITON_IMPORT_ERROR is not None:
+        raise RuntimeError(
+            "CUDA/Triton RMSNorm requested but Triton is not installed"
+        ) from _TRITON_IMPORT_ERROR
 
 
 # =============================================================================
@@ -181,8 +260,31 @@ class TritonRMSNormFunction(torch.autograd.Function):
     def forward(ctx, x, weight, eps):
         # x shape: [*, hidden_size] — flatten all leading dims into num_rows
         orig_shape = x.shape
-        x_2d = x.view(-1, orig_shape[-1])
+        if x.dim() == 0:
+            raise ValueError("RMSNorm expects at least one dimension")
+        # Preserve a legal 2-D row-strided view.  For higher-rank non-contiguous
+        # inputs reshape may materialize a view, but never changes values or
+        # writes into the caller's storage; the returned gradient is reshaped
+        # back to the original logical shape.
+        if x.dim() == 2:
+            x_2d = x
+        elif x.is_contiguous():
+            x_2d = x.view(-1, orig_shape[-1])
+        else:
+            x_2d = x.reshape(-1, orig_shape[-1])
         num_rows, hidden_size = x_2d.shape
+        ctx.is_musa = False
+
+        if x.device.type == "musa":
+            native = _load_musa_extension()
+            y, rnorm = native.forward(x_2d, weight, float(eps))
+            ctx.save_for_backward(x_2d, weight, rnorm)
+            ctx.hidden_size = hidden_size
+            ctx.orig_shape = orig_shape
+            ctx.is_musa = True
+            return y.view(orig_shape)
+
+        _require_triton()
 
         # Allocate output and saved tensors
         y = torch.empty_like(x_2d)
@@ -214,6 +316,13 @@ class TritonRMSNormFunction(torch.autograd.Function):
         x_2d, weight, rnorm = ctx.saved_tensors
         dy_2d = dy.view(-1, ctx.hidden_size)
         num_rows = x_2d.shape[0]
+
+        if ctx.is_musa:
+            native = _load_musa_extension()
+            dx, dw = native.backward(x_2d, dy_2d, weight, rnorm)
+            return dx.view(ctx.orig_shape), dw, None
+
+        _require_triton()
 
         dx = torch.empty_like(x_2d)
         # Per-row weight gradients stored in FP32 for accurate accumulation.
